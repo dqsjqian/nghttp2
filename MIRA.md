@@ -1,10 +1,10 @@
 # Mira maintenance branch
 
 This is a downstream maintenance fork of [nghttp2/nghttp2](https://github.com/nghttp2/nghttp2),
-based on upstream **v1.70.0**. Upstream copyright notices and the MIT license
+based on upstream **v1.71.0**. Upstream copyright notices and the MIT license
 in `COPYING` remain in place.
 
-## 1.70.0-mira.1
+## 1.71.0-mira.1
 
 Successful CONNECT responses (every 2xx status, including 204) establish a tunnel.
 Their Content-Length is ignored, as required by RFC 9110 section 9.3.6.
@@ -19,7 +19,7 @@ public header. The runtime version identifies the downstream patch with
 ## Build and test
 
 ```sh
-git clone --branch mira --recurse-submodules https://github.com/dqsjqian/nghttp2.git
+git clone --branch v1.71.0-mira.1 --recurse-submodules https://github.com/dqsjqian/nghttp2.git
 cd nghttp2
 cmake -S . -B build/verify -DCMAKE_BUILD_TYPE=Release -DENABLE_LIB_ONLY=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON -DENABLE_FAILMALLOC=OFF -DENABLE_DOC=OFF -DBUILD_TESTING=ON
 cmake --build build/verify --config Release --target main --parallel 4
@@ -28,9 +28,11 @@ ctest --test-dir build/verify -C Release --output-on-failure
 
 ## Releases and upstream updates
 
-The `mira` branch carries the downstream changes. Merge a reviewed stable upstream
-tag, retain upstream history, rerun the complete library tests and the Mira
-integration suite, then publish a new `v1.70.0-mira.N` tag after CI passes.
+Each release tag carries the downstream changes on top of a stable upstream tag.
+For a new upstream release, apply the downstream commits to that tag, retain
+upstream history, rerun the complete library tests and the Mira integration
+suite, then publish a new `v<upstream>-mira.N` tag after CI passes. `main`
+follows upstream development and merges every release line.
 Do not move published tags. When upstream implements this behavior, compare the
 regression tests and remove the local patch once the upstream version passes.
 
