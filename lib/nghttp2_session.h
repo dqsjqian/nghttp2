@@ -161,6 +161,8 @@ typedef struct {
   size_t payloadleft;
   /* padding length for the current frame */
   size_t padlen;
+  /* the sum of field name and value length + overhead */
+  size_t field_blocklen;
   nghttp2_inbound_state state;
   /* Small fixed sized buffer. */
   uint8_t raw_sbuf[32];
@@ -300,7 +302,7 @@ struct nghttp2_session {
   /* Counter of unique ID of PING. Wraps when it exceeds
      NGHTTP2_MAX_UNIQUE_ID */
   uint32_t next_unique_id;
-  /* This is the last-stream-ID we have sent in GOAWAY */
+  /* This is the last-stream-ID we have submitted in GOAWAY */
   int32_t local_last_stream_id;
   /* This is the value in GOAWAY frame received from remote endpoint. */
   int32_t remote_last_stream_id;
@@ -336,6 +338,9 @@ struct nghttp2_session {
   /* Unacked local SETTINGS_MAX_CONCURRENT_STREAMS value. We use this
      to refuse the incoming stream if it exceeds this value. */
   uint32_t pending_local_max_concurrent_stream;
+  /* The pending SETTINGS_MAX_HEADER_LIST_SIZE value.  We use this to
+     refuse the too large field block. */
+  uint32_t pending_max_header_list_size;
   /* The bitwise OR of zero or more of NGHTTP2_TYPEMASK_* values to
      indicate that the default handling of extension frame is
      enabled. */

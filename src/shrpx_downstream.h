@@ -62,6 +62,8 @@ struct BlockedLink;
 struct DownstreamAddrGroup;
 struct DownstreamAddr;
 
+inline constexpr auto SHRPX_NON_FINAL_RESPONSE_OVERHEAD = 32UZ;
+
 class FieldStore {
 public:
   FieldStore(BlockAllocator &balloc, size_t headers_initial_capacity)
@@ -88,6 +90,16 @@ public:
   // Returns pointer to the header field with the name |name|.  If no
   // such header is found, returns nullptr.
   const HeaderRefs::value_type *header(std::string_view name) const;
+
+  // Returns Host header field only if it appears just once.
+  // Otherwise return an error.
+  std::expected<const HeaderRefs::value_type *, Error>
+  verify_single_host() const;
+
+  // Returns Host header field only if it appears just once, or
+  // nullptr if it does not exist.  Otherwise return an error.
+  std::expected<const HeaderRefs::value_type *, Error>
+  verify_single_host_or_none() const;
 
   void add_header_token(std::string_view name, std::string_view value,
                         bool no_index, int32_t token);
@@ -307,8 +319,11 @@ public:
   void inspect_http2_request();
   // Inspects HTTP/1 request.  This checks whether the request is
   // upgrade request and tranfer-encoding etc.
-  void inspect_http1_request();
-  // Returns true if the request is HTTP Upgrade for HTTP/2
+  std::expected<void, Error> inspect_http1_request();
+  // Returns true if the request is HTTP Upgrade for HTTP/2.  The
+  // request must have exactly one HTTP2-Settings header field, and
+  // Connection header field must list both upgrade and
+  // http2-settings.
   bool get_http2_upgrade_request() const;
   // Returns the value of HTTP2-Settings request header field.
   std::string_view get_http2_settings() const;

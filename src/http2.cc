@@ -25,6 +25,7 @@
 #include "http2.h"
 
 #include <print>
+#include <utility>
 
 #include "llhttp.h"
 
@@ -940,7 +941,8 @@ void index_header(HeaderIndex &hdidx, int32_t token, size_t idx) {
     return;
   }
   assert(token < HD_MAXIDX);
-  hdidx[static_cast<size_t>(token)] = static_cast<int16_t>(idx);
+  assert(std::in_range<HeaderIndex::value_type>(idx));
+  hdidx[static_cast<size_t>(token)] = static_cast<HeaderIndex::value_type>(idx);
 }
 
 namespace {
@@ -1324,6 +1326,7 @@ std::string_view path_join(BlockAllocator &balloc, std::string_view base_path,
           p = eat_file(std::ranges::begin(res), p);
         }
         first += 2;
+        first = std::find_if(first, last, [](auto c) { return c != '/'; });
         continue;
       }
       if (*(first + 1) == '.') {
@@ -1334,6 +1337,7 @@ std::string_view path_join(BlockAllocator &balloc, std::string_view base_path,
         if (*(first + 2) == '/') {
           p = eat_dir(std::ranges::begin(res), p);
           first += 3;
+          first = std::find_if(first, last, [](auto c) { return c != '/'; });
           continue;
         }
       }
@@ -1361,7 +1365,7 @@ std::string_view path_join(BlockAllocator &balloc, std::string_view base_path,
 
 std::string_view normalize_path(BlockAllocator &balloc, std::string_view path,
                                 std::string_view query) {
-  // First, decode %XX for unreserved characters, then do
+  // First, decode %XX for unreserved characters, ':' and '@', then do
   // http2::path_join
 
   // We won't find %XX if length is less than 3.
@@ -1380,69 +1384,22 @@ std::string_view normalize_path(BlockAllocator &balloc, std::string_view path,
       if (util::is_hex_digit(*(it + 1)) && util::is_hex_digit(*(it + 2))) {
         auto c = static_cast<char>((util::hex_to_uint(*(it + 1)) << 4) +
                                    util::hex_to_uint(*(it + 2)));
-        if (util::in_rfc3986_unreserved_chars(c)) {
+        if (util::in_rfc3986_unreserved_chars(c) || c == ':' || c == '@') {
           *p++ = as_unsigned(c);
 
           it += 3;
 
           continue;
         }
-        *p++ = '%';
-        *p++ = as_unsigned(util::upcase(*(it + 1)));
-        *p++ = as_unsigned(util::upcase(*(it + 2)));
-
-        it += 3;
-
-        continue;
       }
-    }
-    *p++ = as_unsigned(*it++);
-  }
 
-  p = std::ranges::copy(it, std::ranges::end(path), p).out;
-  *p = '\0';
+      *p++ = '%';
+      *p++ = as_unsigned(util::upcase(*(it + 1)));
+      *p++ = as_unsigned(util::upcase(*(it + 2)));
 
-  return path_join(balloc, ""sv, ""sv,
-                   as_string_view(std::ranges::begin(result), p), query);
-}
+      it += 3;
 
-std::string_view normalize_path_colon(BlockAllocator &balloc,
-                                      std::string_view path,
-                                      std::string_view query) {
-  // First, decode %XX for unreserved characters and ':', then do
-  // http2::path_join
-
-  // We won't find %XX if length is less than 3.
-  if (path.size() < 3 ||
-      std::ranges::find(path, '%') == std::ranges::end(path)) {
-    return path_join(balloc, ""sv, ""sv, path, query);
-  }
-
-  // includes last terminal NULL.
-  auto result = make_byte_ref(balloc, path.size() + 1);
-  auto p = std::ranges::begin(result);
-
-  auto it = std::ranges::begin(path);
-  for (; it + 2 < std::ranges::end(path);) {
-    if (*it == '%') {
-      if (util::is_hex_digit(*(it + 1)) && util::is_hex_digit(*(it + 2))) {
-        auto c = static_cast<char>((util::hex_to_uint(*(it + 1)) << 4) +
-                                   util::hex_to_uint(*(it + 2)));
-        if (util::in_rfc3986_unreserved_chars(c) || c == ':') {
-          *p++ = as_unsigned(c);
-
-          it += 3;
-
-          continue;
-        }
-        *p++ = '%';
-        *p++ = as_unsigned(util::upcase(*(it + 1)));
-        *p++ = as_unsigned(util::upcase(*(it + 2)));
-
-        it += 3;
-
-        continue;
-      }
+      continue;
     }
     *p++ = as_unsigned(*it++);
   }
@@ -1477,19 +1434,17 @@ std::string_view rewrite_clean_path(BlockAllocator &balloc,
                         std::string_view{query, fragment});
 }
 
-bool contains_trailers(std::string_view s) {
-  constexpr auto trailers = "trailers"sv;
-
+bool contains_token(std::string_view s, std::string_view token) {
   for (auto p = std::ranges::begin(s), end = std::ranges::end(s);; ++p) {
     p = std::ranges::find_if(p, end,
                              [](char c) { return c != ' ' && c != '\t'; });
-    if (p == end || static_cast<size_t>(end - p) < trailers.size()) {
+    if (p == end || static_cast<size_t>(end - p) < token.size()) {
       return false;
     }
-    if (util::strieq(trailers, std::string_view{p, p + trailers.size()})) {
+    if (util::strieq(token, std::string_view{p, p + token.size()})) {
       // Make sure that there is no character other than white spaces
       // before next "," or end of string.
-      p = std::ranges::find_if(p + trailers.size(), end,
+      p = std::ranges::find_if(p + token.size(), end,
                                [](char c) { return c != ' ' && c != '\t'; });
       if (p == end || *p == ',') {
         return true;
@@ -1501,6 +1456,10 @@ bool contains_trailers(std::string_view s) {
       return false;
     }
   }
+}
+
+bool contains_trailers(std::string_view s) {
+  return contains_token(s, "trailers"sv);
 }
 
 std::expected<std::string_view, Error>
@@ -1600,6 +1559,10 @@ bool check_transfer_encoding(std::string_view s) {
       }
 
       ++it;
+
+      if (it == std::ranges::end(s)) {
+        return false;
+      }
 
       if (util::in_token(*it)) {
         // token

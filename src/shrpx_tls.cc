@@ -187,6 +187,17 @@ std::expected<std::string_view, Error> get_servername(SSL *ssl) {
     return std::unexpected{Error::INTERNAL};
   }
 
+  // The server name must be a host name (RFC 6066, section 3).  It is
+  // later exposed as-is to mruby scripts and log, so reject the name
+  // containing characters which cannot appear in a host name, such as
+  // CR or LF.
+  if (!nghttp2_check_authority(
+        reinterpret_cast<const uint8_t *>(servername.data()),
+        servername.size()) ||
+      util::contains(servername, '@')) {
+    return std::unexpected{Error::INTERNAL};
+  }
+
   return servername;
 }
 } // namespace
@@ -1068,21 +1079,6 @@ SSL_CTX *create_ssl_context(const char *private_key_file, const char *cert_file,
 
   SSL_CTX_set_mode(ssl_ctx, SSL_MODE_RELEASE_BUFFERS);
 
-  if (SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) {
-    Log{WARN} << "Could not load system trusted ca certificates: "
-              << ERR_error_string(ERR_get_error(), nullptr);
-  }
-
-  if (!tlsconf.cacert.empty()) {
-    if (SSL_CTX_load_verify_locations(ssl_ctx, tlsconf.cacert.data(),
-                                      nullptr) != 1) {
-      Log{FATAL} << "Could not load trusted ca certificates from "
-                 << tlsconf.cacert << ": "
-                 << ERR_error_string(ERR_get_error(), nullptr);
-      DIE();
-    }
-  }
-
   if (!tlsconf.private_key_passwd.empty()) {
     SSL_CTX_set_default_passwd_cb(ssl_ctx, ssl_pem_passwd_cb);
     SSL_CTX_set_default_passwd_cb_userdata(ssl_ctx, config);
@@ -1360,21 +1356,6 @@ SSL_CTX *create_quic_ssl_context(const char *private_key_file,
   }
 
   SSL_CTX_set_mode(ssl_ctx, SSL_MODE_RELEASE_BUFFERS);
-
-  if (SSL_CTX_set_default_verify_paths(ssl_ctx) != 1) {
-    Log{WARN} << "Could not load system trusted ca certificates: "
-              << ERR_error_string(ERR_get_error(), nullptr);
-  }
-
-  if (!tlsconf.cacert.empty()) {
-    if (SSL_CTX_load_verify_locations(ssl_ctx, tlsconf.cacert.data(),
-                                      nullptr) != 1) {
-      Log{FATAL} << "Could not load trusted ca certificates from "
-                 << tlsconf.cacert << ": "
-                 << ERR_error_string(ERR_get_error(), nullptr);
-      DIE();
-    }
-  }
 
   if (!tlsconf.private_key_passwd.empty()) {
     SSL_CTX_set_default_passwd_cb(ssl_ctx, ssl_pem_passwd_cb);
@@ -1777,25 +1758,17 @@ std::expected<std::string_view, Error> get_common_name(X509 *cert) {
 } // namespace
 
 std::expected<void, Error> verify_numeric_hostname(X509 *cert,
-                                                   std::string_view hostname,
-                                                   const Address *addr) {
-  auto [saddr, saddrlen] = std::visit(
-    [](auto &&arg) -> std::tuple<const void *, size_t> {
-      using T = std::decay_t<decltype(arg)>;
+                                                   std::string_view hostname) {
+  // |hostname| is the address to verify.  It is not necessarily the
+  // address the socket is connected to (e.g., behind HTTP proxy).
+  std::array<uint8_t, sizeof(in6_addr)> saddr;
+  size_t saddrlen;
 
-      if constexpr (std::is_same_v<T, sockaddr_in>) {
-        return {&arg.sin_addr, sizeof(arg.sin_addr)};
-      }
-
-      if constexpr (std::is_same_v<T, sockaddr_in6>) {
-        return {&arg.sin6_addr, sizeof(arg.sin6_addr)};
-      }
-
-      return {};
-    },
-    addr->skaddr);
-
-  if (saddrlen == 0) {
+  if (inet_pton(AF_INET, hostname.data(), saddr.data()) == 1) {
+    saddrlen = sizeof(in_addr);
+  } else if (inet_pton(AF_INET6, hostname.data(), saddr.data()) == 1) {
+    saddrlen = sizeof(in6_addr);
+  } else {
     return std::unexpected{Error::TLS_VERIFY_PEER};
   }
 
@@ -1804,7 +1777,6 @@ std::expected<void, Error> verify_numeric_hostname(X509 *cert,
   if (altnames) {
     auto altnames_deleter = defer([altnames] { GENERAL_NAMES_free(altnames); });
     auto n = static_cast<size_t>(sk_GENERAL_NAME_num(altnames));
-    auto ip_found = false;
     for (size_t i = 0; i < n; ++i) {
       auto altname = sk_GENERAL_NAME_value(
         altnames, static_cast<nghttp2_ssl_stack_index_type>(i));
@@ -1819,15 +1791,14 @@ std::expected<void, Error> verify_numeric_hostname(X509 *cert,
       auto ip_addrlen =
         static_cast<size_t>(ASN1_STRING_length(altname->d.iPAddress));
 
-      ip_found = true;
-      if (saddrlen == ip_addrlen && memcmp(saddr, ip_addr, ip_addrlen) == 0) {
+      if (saddrlen == ip_addrlen &&
+          memcmp(saddr.data(), ip_addr, ip_addrlen) == 0) {
         return {};
       }
     }
 
-    if (ip_found) {
-      return std::unexpected{Error::TLS_VERIFY_PEER};
-    }
+    // No CN fallback if SAN is found.
+    return std::unexpected{Error::TLS_VERIFY_PEER};
   }
 
   auto maybe_cn = get_common_name(cert);
@@ -1851,7 +1822,6 @@ std::expected<void, Error> verify_dns_hostname(X509 *cert,
   auto altnames = static_cast<GENERAL_NAMES *>(
     X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr));
   if (altnames) {
-    auto dns_found = false;
     auto altnames_deleter = defer([altnames] { GENERAL_NAMES_free(altnames); });
     auto n = static_cast<size_t>(sk_GENERAL_NAME_num(altnames));
     for (size_t i = 0; i < n; ++i) {
@@ -1882,19 +1852,14 @@ std::expected<void, Error> verify_dns_hostname(X509 *cert,
         }
       }
 
-      dns_found = true;
-
       if (tls_hostname_match(as_string_view(name, static_cast<size_t>(len)),
                              hostname)) {
         return {};
       }
     }
 
-    // RFC 6125, section 6.4.4. says that client MUST not seek a match
-    // for CN if a dns dNSName is found.
-    if (dns_found) {
-      return std::unexpected{Error::TLS_VERIFY_PEER};
-    }
+    // No CN fallback if SAN is found.
+    return std::unexpected{Error::TLS_VERIFY_PEER};
   }
 
   auto maybe_cn = get_common_name(cert);
@@ -1922,18 +1887,17 @@ std::expected<void, Error> verify_dns_hostname(X509 *cert,
 }
 
 namespace {
-std::expected<void, Error>
-verify_hostname(X509 *cert, std::string_view hostname, const Address *addr) {
+std::expected<void, Error> verify_hostname(X509 *cert,
+                                           std::string_view hostname) {
   if (util::numeric_host(hostname.data())) {
-    return verify_numeric_hostname(cert, hostname, addr);
+    return verify_numeric_hostname(cert, hostname);
   }
 
   return verify_dns_hostname(cert, hostname);
 }
 } // namespace
 
-std::expected<void, Error> check_cert(SSL *ssl, const Address *addr,
-                                      std::string_view host) {
+std::expected<void, Error> check_cert(SSL *ssl, std::string_view host) {
 #if OPENSSL_3_0_0_API
   auto cert = SSL_get0_peer_certificate(ssl);
 #else  // !OPENSSL_3_0_0_API
@@ -1949,17 +1913,16 @@ std::expected<void, Error> check_cert(SSL *ssl, const Address *addr,
   auto cert_deleter = defer([cert] { X509_free(cert); });
 #endif // !OPENSSL_3_0_0_API
 
-  if (auto rv = verify_hostname(cert, host, addr); !rv) {
+  if (auto rv = verify_hostname(cert, host); !rv) {
     Log{ERROR} << "Certificate verification failed: hostname does not match";
     return rv;
   }
   return {};
 }
 
-std::expected<void, Error> check_cert(SSL *ssl, const DownstreamAddr *addr,
-                                      const Address *raddr) {
+std::expected<void, Error> check_cert(SSL *ssl, const DownstreamAddr *addr) {
   auto hostname = addr->sni.empty() ? addr->host : addr->sni;
-  return check_cert(ssl, raddr, hostname);
+  return check_cert(ssl, hostname);
 }
 
 std::expected<size_t, Error> CertLookupTree::add_cert(std::string_view hostname,

@@ -240,7 +240,8 @@ int remove_connection_id(ngtcp2_conn *conn, const ngtcp2_cid *cid,
 }
 } // namespace
 
-void Http3Upstream::http_begin_request_headers(int64_t stream_id) {
+std::expected<void, Error>
+Http3Upstream::http_begin_request_headers(int64_t stream_id) {
   auto downstream =
     std::make_unique<Downstream>(this, handler_->get_mcpool(), stream_id);
   nghttp3_conn_set_stream_user_data(httpconn_, stream_id, downstream.get());
@@ -255,6 +256,17 @@ void Http3Upstream::http_begin_request_headers(int64_t stream_id) {
   req.http_minor = 0;
 
   add_pending_downstream(std::move(downstream));
+
+  ++num_requests_;
+
+  auto config = get_config();
+  auto &httpconf = config->http;
+
+  if (httpconf.max_requests <= num_requests_) {
+    return start_graceful_shutdown();
+  }
+
+  return {};
 }
 
 void Http3Upstream::add_pending_downstream(
@@ -1452,10 +1464,20 @@ Http3Upstream::on_downstream_body(Downstream *downstream,
   body->append(data);
 
   if (flush) {
-    nghttp3_conn_resume_stream(httpconn_, downstream->get_stream_id());
+    auto stream_id = downstream->get_stream_id();
 
-    downstream->ensure_upstream_wtimer();
-    downstream->register_upstream_write_rate_timer();
+    // Timers are stopped in on_stream_write, which is only called
+    // when data of this stream is written to QUIC stack.  Do not
+    // start them if there is nothing to write (e.g., an empty DATA
+    // frame from backend); otherwise they just expire.  This has to
+    // be checked before resuming stream.
+    if (body->rleft_mark() ||
+        !nghttp3_conn_is_stream_flushed(httpconn_, stream_id)) {
+      downstream->ensure_upstream_wtimer();
+      downstream->register_upstream_write_rate_timer();
+    }
+
+    nghttp3_conn_resume_stream(httpconn_, stream_id);
   }
 
   return {};
@@ -2067,7 +2089,9 @@ int http_begin_request_headers(nghttp3_conn *conn, int64_t stream_id,
   }
 
   auto upstream = static_cast<Http3Upstream *>(user_data);
-  upstream->http_begin_request_headers(stream_id);
+  if (!upstream->http_begin_request_headers(stream_id)) {
+    return NGHTTP3_ERR_CALLBACK_FAILURE;
+  }
 
   return 0;
 }
@@ -2275,6 +2299,11 @@ Http3Upstream::http_end_request_headers(Downstream *downstream, int fin) {
   if (path) {
     if (method_token == HTTP_OPTIONS && path->value == "*"sv) {
       // Server-wide OPTIONS request.  Path is empty.
+    } else if (path->value.empty() || path->value[0] != '/') {
+      // nghttp3 checks the form of :path only for http and https
+      // schemes.  We require origin-form for all schemes because we
+      // select backend and construct request-target with it.
+      return error_reply(downstream, 400);
     } else if (config->http2_proxy &&
                faddr->alt_mode == UpstreamAltMode::NONE) {
       req.path = path->value;
@@ -2383,12 +2412,14 @@ Http3Upstream::initiate_downstream(Downstream *downstream) {
         }
       }
 
+      downstream->pop_downstream_connection();
       downstream_queue_.mark_failure(downstream);
 
       return {};
     }
 
     if (downstream->get_response_state() == DownstreamState::MSG_COMPLETE) {
+      downstream->pop_downstream_connection();
       return {};
     }
   }
@@ -2841,9 +2872,11 @@ std::expected<void, Error> Http3Upstream::check_shutdown() {
 std::expected<void, Error> Http3Upstream::start_graceful_shutdown() {
   int rv;
 
-  if (ev_is_active(&shutdown_timer_)) {
+  if (graceful_shutdown_started_) {
     return {};
   }
+
+  graceful_shutdown_started_ = true;
 
   if (!httpconn_) {
     return std::unexpected{Error::INTERNAL};

@@ -90,6 +90,7 @@ void HttpsUpstream::on_start_request() {
   auto downstream =
     std::make_unique<Downstream>(this, handler_->get_mcpool(), 0);
 
+  downstream->reset_upstream_rtimer();
   attach_downstream(std::move(downstream));
 
   auto &httpconf = get_config()->http;
@@ -134,10 +135,11 @@ int htp_uricb(llhttp_t *htp, const char *data, size_t len) {
   req.fs.add_extra_buffer_size(len);
 
   if (req.method == HTTP_CONNECT) {
-    req.authority =
-      concat_string_ref(balloc, req.authority, std::string_view{data, len});
+    req.authority = realloc_concat_string_ref(balloc, req.authority,
+                                              std::string_view{data, len});
   } else {
-    req.path = concat_string_ref(balloc, req.path, std::string_view{data, len});
+    req.path =
+      realloc_concat_string_ref(balloc, req.path, std::string_view{data, len});
   }
 
   return 0;
@@ -339,6 +341,7 @@ int htp_hdrs_completecb(llhttp_t *htp) {
 
   req.connection_close = !llhttp_should_keep_alive(htp);
 
+  downstream->reset_upstream_rtimer();
   handler->stop_read_timer();
 
   auto method = req.method;
@@ -388,28 +391,43 @@ int htp_hdrs_completecb(llhttp_t *htp) {
     req.fs.content_length = static_cast<int64_t>(htp->content_length);
   }
 
-  auto host = req.fs.header(http2::HD_HOST);
-
   if (req.http_major > 1 || req.http_minor > 1) {
     req.http_major = 1;
     req.http_minor = 1;
     return -1;
   }
 
-  if (req.http_major == 1 && req.http_minor == 1 && !host) {
-    return -1;
+  const HeaderRefs::value_type *host;
+
+  if (req.http_major == 1 && req.http_minor == 1) {
+    auto maybe_host = req.fs.verify_single_host();
+    if (!maybe_host) {
+      return -1;
+    }
+
+    host = *maybe_host;
+  } else {
+    auto maybe_host = req.fs.verify_single_host_or_none();
+    if (!maybe_host) {
+      return -1;
+    }
+
+    host = *maybe_host;
   }
 
   if (host) {
     const auto &value = host->value;
 
     if (!nghttp2_check_authority(
-          reinterpret_cast<const uint8_t *>(value.data()), value.size())) {
+          reinterpret_cast<const uint8_t *>(value.data()), value.size()) ||
+        util::contains(value, '@')) {
       return -1;
     }
   }
 
-  downstream->inspect_http1_request();
+  if (!downstream->inspect_http1_request()) {
+    return -1;
+  }
 
   if ((req.upgrade_request || llhttp_get_upgrade(htp)) &&
       (req.fs.header(http2::HD_TRANSFER_ENCODING) ||
@@ -465,6 +483,14 @@ int htp_hdrs_completecb(llhttp_t *htp) {
     } else {
       rewrite_request_host_path_from_uri(balloc, req, req.path, u);
     }
+  } else if (!nghttp2_check_authority(
+               reinterpret_cast<const uint8_t *>(req.authority.data()),
+               req.authority.size()) ||
+             util::contains(req.authority, '@')) {
+    // The request-target of CONNECT is authority-form, and it is used
+    // as authority as is.  Apply the same check as :authority in
+    // HTTP/2, which does not allow '@'.
+    return -1;
   }
 
   downstream->set_request_state(DownstreamState::HEADER_COMPLETE);
@@ -543,6 +569,7 @@ int htp_hdrs_completecb(llhttp_t *htp) {
     }
 
     if (downstream->get_response_state() == DownstreamState::MSG_COMPLETE) {
+      downstream->pop_downstream_connection();
       return 0;
     }
   }
@@ -586,6 +613,8 @@ int htp_bodycb(llhttp_t *htp, const char *data, size_t len) {
     return HPE_USER;
   }
 
+  downstream->reset_upstream_rtimer();
+
   if (!downstream->push_upload_data_chunk(
         as_uint8_span(std::span{data, len}))) {
     // Ignore error if response has been completed.  We will end up in
@@ -615,6 +644,8 @@ int htp_msg_completecb(llhttp_t *htp) {
   for (auto &kv : req.fs.trailers()) {
     kv.value = util::rstrip(balloc, kv.value);
   }
+
+  downstream->disable_upstream_rtimer();
 
   downstream->set_request_state(DownstreamState::MSG_COMPLETE);
   req.http1_msg_complete = true;
@@ -659,6 +690,8 @@ std::expected<void, Error> HttpsUpstream::on_read() {
   // callback chain called by llhttp_execute()
   if (downstream && downstream->request().http1_msg_complete &&
       downstream->get_upgraded()) {
+    downstream->reset_upstream_rtimer();
+
     if (auto rv = downstream->push_upload_data_chunk(rb->peek()); !rv) {
       return rv;
     }
@@ -766,6 +799,14 @@ std::expected<void, Error> HttpsUpstream::on_read() {
     }
 
     error_reply(status_code);
+
+    if (downstream) {
+      // Drop backend connection now, just like the other error
+      // paths.  Otherwise, the response parser may still get data
+      // from backend and it confuses response header fields with
+      // trailer fields because response state is now MSG_COMPLETE.
+      downstream->pop_downstream_connection();
+    }
 
     handler_->signal_write();
 
@@ -1384,6 +1425,10 @@ HttpsUpstream::on_downstream_header_complete(Downstream *downstream) {
 
   downstream->register_upstream_write_rate_timer();
 
+  if (downstream->get_upgraded()) {
+    downstream->reset_upstream_rtimer();
+  }
+
   return {};
 }
 
@@ -1629,6 +1674,15 @@ bool HttpsUpstream::response_empty() const {
   auto buf = downstream_->get_response_buf();
 
   return buf->rleft() == 0;
+}
+
+std::expected<void, Error> HttpsUpstream::on_timeout(Downstream *downstream) {
+  if (log_enabled(INFO)) {
+    Log{INFO, this} << "Stream timeout stream_id="
+                    << downstream->get_stream_id();
+  }
+
+  return std::unexpected{Error::NETWORK};
 }
 
 } // namespace shrpx

@@ -337,6 +337,11 @@ void ConnectionHandler::join_worker() {
 
 void ConnectionHandler::graceful_shutdown_worker() {
   if (single_worker_) {
+    // Worker threads do this when they receive GRACEFUL_SHUTDOWN
+    // event.  Single worker does not get the event, so stop accepting
+    // new connections here.
+    single_worker_->drain_and_delete_listener();
+
     return;
   }
 
@@ -583,11 +588,13 @@ std::expected<void, Error> ConnectionHandler::forward_quic_packet(
 
   auto worker = *maybe_worker;
 
-  worker->send(WorkerEvent{
-    .type = WorkerEventType::QUIC_PKT_FORWARD,
-    .quic_pkt = std::make_unique<QUICPacket>(faddr->index, remote_addr,
-                                             local_addr, pi, data),
-  });
+  if (!worker->send(WorkerEvent{
+        .type = WorkerEventType::QUIC_PKT_FORWARD,
+        .quic_pkt = std::make_unique<QUICPacket>(faddr->index, remote_addr,
+                                                 local_addr, pi, data),
+      })) {
+    return std::unexpected{Error::ENTITY_NOT_FOUND};
+  }
 
   return {};
 }
@@ -631,7 +638,7 @@ std::expected<QUICLingeringWorkerProcess *, Error>
 ConnectionHandler::match_quic_lingering_worker_process_worker_id(
   const WorkerID &wid) {
   for (auto &lwps : quic_lingering_worker_processes_) {
-    if (find_worker_index(lwps.worker_ids, wid) != -1) {
+    if (find_worker_index(lwps.worker_ids, wid)) {
       return &lwps;
     }
   }

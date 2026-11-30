@@ -99,6 +99,10 @@ Http2DownstreamConnection::attach_downstream(Downstream *downstream) {
   http2session_->signal_write();
 
   downstream_ = downstream;
+  // If the request is being retried, downstream may still have the
+  // stream ID assigned by the previous Http2Session.  It is
+  // meaningless in http2session_.
+  downstream_->set_downstream_stream_id(-1);
   downstream_->reset_downstream_rtimer();
 
   auto &req = downstream_->request();
@@ -525,9 +529,7 @@ std::expected<void, Error> Http2DownstreamConnection::push_upload_data_chunk(
   std::span<const uint8_t> data) {
   if (!downstream_->get_request_header_sent()) {
     auto output = downstream_->get_blocked_request_buf();
-    auto &req = downstream_->request();
     output->append(data);
-    req.unconsumed_body_length += data.size();
     return {};
   }
 

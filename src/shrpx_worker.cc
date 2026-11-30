@@ -480,6 +480,13 @@ void Worker::run_async() {
     (void)reopen_log_files(get_config()->logging);
     ev_run(loop_);
 
+    {
+      std::lock_guard<std::mutex> g(m_);
+
+      stopped_ = true;
+      q_.clear();
+    }
+
 #  ifdef NGHTTP2_OPENSSL_IS_WOLFSSL
     wc_ecc_fp_free();
 #  endif // defined(NGHTTP2_OPENSSL_IS_WOLFSSL)
@@ -487,14 +494,20 @@ void Worker::run_async() {
 #endif // !defined(NOTHREADS)
 }
 
-void Worker::send(WorkerEvent event) {
+bool Worker::send(WorkerEvent event) {
   {
     std::lock_guard<std::mutex> g(m_);
+
+    if (stopped_) {
+      return false;
+    }
 
     q_.emplace_back(std::move(event));
   }
 
   ev_async_send(loop_, &w_);
+
+  return true;
 }
 
 void Worker::process_events() {
@@ -1616,8 +1629,9 @@ size_t match_downstream_addr_group(
   size_t catch_all, BlockAllocator &balloc) {
   if (util::contains(hostport, '/')) {
     // We use '/' specially, and if '/' is included in host, it breaks
-    // our code.  Select catch-all case.
-    return catch_all;
+    // our code.  Treat it as if host is empty so that the patterns
+    // which only have path are still consulted.
+    hostport = ""sv;
   }
 
   auto fragment = std::ranges::find(raw_path, '#');
@@ -1633,22 +1647,19 @@ size_t match_downstream_addr_group(
                                             catch_all, balloc);
   }
 
+  // If host is malformed, leave host empty.  It never matches the
+  // patterns with host, but the patterns which only have path are
+  // still consulted, just like the request without host.
   std::string_view host;
   if (hostport[0] == '[') {
     // assume this is IPv6 numeric address
     auto p = std::ranges::find(hostport, ']');
-    if (p == std::ranges::end(hostport)) {
-      return catch_all;
+    if (p != std::ranges::end(hostport) &&
+        (p + 1 == std::ranges::end(hostport) || *(p + 1) == ':')) {
+      host = std::string_view{std::ranges::begin(hostport), p + 1};
     }
-    if (p + 1 < std::ranges::end(hostport) && *(p + 1) != ':') {
-      return catch_all;
-    }
-    host = std::string_view{std::ranges::begin(hostport), p + 1};
   } else {
     auto p = std::ranges::find(hostport, ':');
-    if (p == std::ranges::begin(hostport)) {
-      return catch_all;
-    }
     host = std::string_view{std::ranges::begin(hostport), p};
   }
 

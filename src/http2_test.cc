@@ -437,6 +437,17 @@ void test_http2_path_join(void) {
     auto relq = "charlie"sv;
     assert_eq("/alpha/bravo?charlie", http2::path_join(base, baseq, rel, relq));
   }
+  {
+    // repeated '/'s after '.' and '..' segments.
+    auto base = ""sv;
+    auto baseq = ""sv;
+    auto relq = ""sv;
+    assert_eq("/alpha", http2::path_join(base, baseq, "/.//alpha"sv, relq));
+    assert_eq("/alpha/bravo",
+              http2::path_join(base, baseq, "/alpha/.///bravo"sv, relq));
+    assert_eq("/bravo",
+              http2::path_join(base, baseq, "/alpha/..//bravo"sv, relq));
+  }
   // Test cases from RFC 3986, section 5.4.
   constexpr auto base = "/b/c/d;p"sv;
   constexpr auto baseq = "q"sv;
@@ -608,7 +619,7 @@ void test_http2_normalize_path(void) {
 
   assert_eq("/alpha", http2::normalize_path("/a%6c%70%68%61"sv, ""sv));
 
-  assert_eq("/alpha%2F%3A", http2::normalize_path("/alpha%2f%3a"sv, ""sv));
+  assert_eq("/alpha%2F:", http2::normalize_path("/alpha%2f%3a"sv, ""sv));
 
   assert_eq("/%2F", http2::normalize_path("%2f"sv, ""sv));
 
@@ -619,6 +630,22 @@ void test_http2_normalize_path(void) {
   assert_eq("/", http2::normalize_path(""sv, ""sv));
 
   assert_eq("/alpha?bravo", http2::normalize_path("/alpha"sv, "bravo"sv));
+
+  // '%' which is not followed by 2 hex digits must not be completed
+  // into %XX by the following percent-decoded characters.
+  assert_eq("/%%361dmin", http2::normalize_path("/%%361dmin"sv, ""sv));
+
+  assert_eq("/%6%31dmin", http2::normalize_path("/%6%31dmin"sv, ""sv));
+
+  assert_eq("/%%32E%%32E/alpha",
+            http2::normalize_path("/%%32E%%32E/alpha"sv, ""sv));
+
+  // %XX which is kept is written as a whole, so decoding can resume
+  // after it.
+  assert_eq("/%%2fa"sv, http2::normalize_path("/%%2f%61"sv, ""sv));
+
+  // %3A and %40 are decoded.
+  assert_eq("/:@"sv, http2::normalize_path("/%3a%40"sv, ""sv));
 }
 
 void test_http2_rewrite_clean_path(void) {
@@ -629,12 +656,14 @@ void test_http2_rewrite_clean_path(void) {
             http2::rewrite_clean_path(balloc, "/alpha/%62ravo/"sv));
 
   // percent-encoding is converted to upper case.
-  assert_eq("/delta%3A"sv, http2::rewrite_clean_path(balloc, "/delta%3a"sv));
+  assert_eq("/delta%3B"sv, http2::rewrite_clean_path(balloc, "/delta%3b"sv));
 
   // path component is normalized before matching
   assert_eq("/alpha/bravo/"sv,
             http2::rewrite_clean_path(
               balloc, "/alpha/charlie/%2e././bravo/delta/.."sv));
+
+  assert_eq("/delta:@"sv, http2::rewrite_clean_path(balloc, "/delta%3a%40"sv));
 
   assert_eq("alpha%3a"sv, http2::rewrite_clean_path(balloc, "alpha%3a"sv));
 
@@ -642,6 +671,9 @@ void test_http2_rewrite_clean_path(void) {
 
   assert_eq("/alpha?bravo"sv,
             http2::rewrite_clean_path(balloc, "//alpha?bravo"sv));
+
+  assert_eq("/alpha/bravo"sv,
+            http2::rewrite_clean_path(balloc, "/%2e//alpha/bravo"sv));
 }
 
 void test_http2_contains_trailers(void) {
@@ -679,6 +711,7 @@ void test_http2_check_transfer_encoding(void) {
   assert_false(http2::check_transfer_encoding("foo,,chunked"sv));
   assert_false(http2::check_transfer_encoding("chunked;foo"sv));
   assert_false(http2::check_transfer_encoding("chunked;"sv));
+  assert_false(http2::check_transfer_encoding("chunked;foo="sv));
   assert_false(http2::check_transfer_encoding("chunked;foo=bar;"sv));
   assert_false(http2::check_transfer_encoding("chunked;?=bar"sv));
   assert_false(http2::check_transfer_encoding("chunked;=bar"sv));

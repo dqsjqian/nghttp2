@@ -336,7 +336,7 @@ enum {
   HD_MAXIDX,
 };
 
-using HeaderIndex = std::array<int16_t, HD_MAXIDX>;
+using HeaderIndex = std::array<int32_t, HD_MAXIDX>;
 
 // Looks up header token for header name |name|.  Only headers we are
 // interested in are tokenized.  If header name cannot be tokenized,
@@ -391,17 +391,14 @@ std::string_view to_method_string(int method_token);
 std::string_view normalize_path(BlockAllocator &balloc, std::string_view path,
                                 std::string_view query);
 
-// normalize_path_colon is like normalize_path, but it additionally
-// does percent-decoding %3A in order to workaround the issue that ':'
-// cannot be included in backend pattern.
-std::string_view normalize_path_colon(BlockAllocator &balloc,
-                                      std::string_view path,
-                                      std::string_view query);
-
 std::string normalize_path(std::string_view path, std::string_view query);
 
 std::string_view rewrite_clean_path(BlockAllocator &balloc,
                                     std::string_view src);
+
+// Returns true if comma separated list |s| contains |token|.  The
+// comparison is case-insensitive.
+bool contains_token(std::string_view s, std::string_view token);
 
 // Returns true if te header field value |s| contains "trailers".
 bool contains_trailers(std::string_view s);

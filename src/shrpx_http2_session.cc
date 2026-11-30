@@ -579,9 +579,7 @@ std::expected<void, Error> Http2Session::initiate_connection() {
       on_read_ = &Http2Session::read_noop;
       on_write_ = &Http2Session::write_noop;
 
-      if (auto rv = connected(); !rv) {
-        return rv;
-      }
+      return connected();
     }
 
     write_ = &Http2Session::connected;
@@ -998,6 +996,7 @@ std::expected<void, Error> on_response_headers(Http2Session *http2session,
 
   auto config = get_config();
   auto &loggingconf = config->logging;
+  auto &httpconf = config->http;
 
   downstream->set_expect_final_response(false);
 
@@ -1033,6 +1032,27 @@ std::expected<void, Error> on_response_headers(Http2Session *http2session,
     if (log_enabled(INFO)) {
       Log{INFO, http2session} << "This is non-final response.";
     }
+
+    // For non-final response, charge the overhead to the field buffer
+    // because the :status header is very small.
+    if (resp.fs.buffer_size() + SHRPX_NON_FINAL_RESPONSE_OVERHEAD >
+        httpconf.response_header_field_buffer) {
+      Log{INFO, downstream}
+        << "Too large header field size="
+        << resp.fs.buffer_size() + SHRPX_NON_FINAL_RESPONSE_OVERHEAD;
+
+      if (auto rv = http2session->submit_rst_stream(frame->hd.stream_id,
+                                                    NGHTTP2_PROTOCOL_ERROR);
+          !rv) {
+        return rv;
+      }
+
+      downstream->set_response_state(DownstreamState::MSG_RESET);
+
+      return {};
+    }
+
+    resp.fs.add_extra_buffer_size(SHRPX_NON_FINAL_RESPONSE_OVERHEAD);
 
     downstream->set_expect_final_response(true);
     // After Upstream::on_downstream_header_complete, Dowstream's
@@ -1413,6 +1433,17 @@ int on_frame_not_send_callback(nghttp2_session *session,
     }
 
     return 0;
+  }
+
+  // The library closes the stream if request HEADERS could not be
+  // sent.  Otherwise (e.g., trailers), the stream has already been
+  // opened and the backend has seen it, so issue RST_STREAM here
+  // because Http2DownstreamConnection does not do it for
+  // DownstreamState::MSG_RESET.
+  if (frame->headers.cat != NGHTTP2_HCAT_REQUEST &&
+      !http2session->submit_rst_stream(frame->hd.stream_id,
+                                       NGHTTP2_INTERNAL_ERROR)) {
+    return NGHTTP2_ERR_CALLBACK_FAILURE;
   }
 
   // To avoid stream hanging around, flag DownstreamState::MSG_RESET.
@@ -1883,7 +1914,7 @@ std::expected<void, Error> Http2Session::read_clear() {
   std::array<uint8_t, 16_k> rawbuf;
   auto buf = std::span{rawbuf};
 
-  for (;;) {
+  for (auto i = 0UZ; i < MAX_READ_PER_EVENT; ++i) {
     auto maybe_data = conn_.read_clear(buf);
     if (!maybe_data) {
       return std::unexpected{maybe_data.error()};
@@ -1891,13 +1922,15 @@ std::expected<void, Error> Http2Session::read_clear() {
 
     auto data = *maybe_data;
     if (data.empty()) {
-      return write_clear();
+      return do_write();
     }
 
     if (auto rv = on_read(data); !rv) {
       return rv;
     }
   }
+
+  return write_clear();
 }
 
 std::expected<void, Error> Http2Session::write_clear() {
@@ -1962,7 +1995,7 @@ std::expected<void, Error> Http2Session::tls_handshake() {
   }
 
   if (!get_config()->tls.insecure) {
-    if (auto rv = tls::check_cert(conn_.tls.ssl, addr_, raddr_); !rv) {
+    if (auto rv = tls::check_cert(conn_.tls.ssl, addr_); !rv) {
       downstream_failure(addr_, raddr_);
 
       return rv;
@@ -1988,7 +2021,7 @@ std::expected<void, Error> Http2Session::read_tls() {
 
   ERR_clear_error();
 
-  for (;;) {
+  for (auto i = 0UZ; i < MAX_READ_PER_EVENT; ++i) {
     auto maybe_data = conn_.read_tls(buf);
     if (!maybe_data) {
       return std::unexpected{maybe_data.error()};
@@ -1996,13 +2029,19 @@ std::expected<void, Error> Http2Session::read_tls() {
 
     auto data = *maybe_data;
     if (data.empty()) {
-      return write_tls();
+      return do_write();
     }
 
     if (auto rv = on_read(data); !rv) {
       return rv;
     }
   }
+
+  // The socket might not become readable again if the rest of the
+  // data has already been read into SSL object.
+  conn_.handle_tls_pending_read();
+
+  return write_tls();
 }
 
 std::expected<void, Error> Http2Session::write_tls() {

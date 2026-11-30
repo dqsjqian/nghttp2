@@ -374,6 +374,11 @@ Http2Upstream::on_request_headers(Downstream *downstream,
   if (path) {
     if (method_token == HTTP_OPTIONS && path->value == "*"sv) {
       // Server-wide OPTIONS request.  Path is empty.
+    } else if (path->value.empty() || path->value[0] != '/') {
+      // libnghttp2 checks the form of :path only for http and https
+      // schemes.  We require origin-form for all schemes because we
+      // select backend and construct request-target with it.
+      return error_reply(downstream, 400);
     } else if (config->http2_proxy &&
                faddr->alt_mode == UpstreamAltMode::NONE) {
       req.path = path->value;
@@ -485,12 +490,14 @@ Http2Upstream::initiate_downstream(Downstream *downstream) {
         }
       }
 
+      downstream->pop_downstream_connection();
       downstream_queue_.mark_failure(downstream);
 
       return {};
     }
 
     if (downstream->get_response_state() == DownstreamState::MSG_COMPLETE) {
+      downstream->pop_downstream_connection();
       return {};
     }
   }
@@ -756,12 +763,13 @@ int send_data_callback(nghttp2_session *session, nghttp2_frame *frame,
 
   wb->append(PADDING.data(), padlen);
 
+  handler->extend_write_rate_timer(length);
+
   if (body->rleft() == 0) {
     downstream->disable_upstream_wtimer();
     downstream->unregister_upstream_write_rate_timer();
   } else {
     downstream->reset_upstream_wtimer();
-    handler->extend_write_rate_timer(length);
   }
 
   if (length > 0 && !downstream->resume_read(SHRPX_NO_BUFFER, length)) {
@@ -841,9 +849,12 @@ void Http2Upstream::check_shutdown() {
 
 void Http2Upstream::start_graceful_shutdown() {
   int rv;
-  if (ev_is_active(&shutdown_timer_)) {
+
+  if (graceful_shutdown_started_) {
     return;
   }
+
+  graceful_shutdown_started_ = true;
 
   rv = nghttp2_submit_shutdown_notice(session_);
   if (rv != 0) {
@@ -909,8 +920,13 @@ nghttp2_session_callbacks *create_http2_upstream_callbacks() {
 }
 
 namespace {
-size_t downstream_queue_size(Worker *worker) {
-  auto &downstreamconf = *worker->get_downstream_config();
+size_t downstream_queue_size(ClientHandler *handler) {
+  // API and health monitor requests do not use backend connection.
+  if (handler->get_upstream_addr()->alt_mode != UpstreamAltMode::NONE) {
+    return 0;
+  }
+
+  auto &downstreamconf = *handler->get_worker()->get_downstream_config();
 
   if (get_config()->http2_proxy) {
     return downstreamconf.connections_per_host;
@@ -922,7 +938,7 @@ size_t downstream_queue_size(Worker *worker) {
 
 Http2Upstream::Http2Upstream(ClientHandler *handler)
   : wb_(handler->get_worker()->get_mcpool()),
-    downstream_queue_(downstream_queue_size(handler->get_worker()),
+    downstream_queue_(downstream_queue_size(handler),
                       !get_config()->http2_proxy),
     handler_(handler) {
   int rv;
@@ -1415,6 +1431,7 @@ nghttp2_ssize downstream_data_read_callback(nghttp2_session *session,
   if (nread == 0 && ((*data_flags) & NGHTTP2_DATA_FLAG_EOF) == 0) {
     if (body->rleft() == 0) {
       downstream->disable_upstream_wtimer();
+      downstream->unregister_upstream_write_rate_timer();
     }
 
     return NGHTTP2_ERR_DEFERRED;

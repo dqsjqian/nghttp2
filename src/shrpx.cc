@@ -1940,7 +1940,8 @@ Options:
               host    pattern    "*.nghttp2.org"    matches    against
               "www.nghttp2.org"  and  "git.ngttp2.org", but  does  not
               match  against  "nghttp2.org".   The exact  hosts  match
-              takes precedence over the wildcard hosts match.
+              takes   precedence  over   the  wildcard   hosts  match.
+              Specifying just "*" is not allowed.
 
               If path  part ends with  "*", it is treated  as wildcard
               path.  The  wildcard path  behaves differently  from the
@@ -1961,9 +1962,9 @@ Options:
               When doing  a match, nghttpx made  some normalization to
               pattern, request host and path.  For host part, they are
               converted to lower case.  For path part, percent-encoded
-              unreserved characters  defined in RFC 3986  are decoded,
-              and any  dot-segments (".."  and ".")   are resolved and
-              removed.
+              unreserved characters  defined in RFC 3986,  ':' and '@'
+              are decoded,  and any dot-segments (".."   and ".")  are
+              resolved and removed.
 
               For   example,   -b'127.0.0.1,8080;nghttp2.org/httpbin/'
               matches the  request host "nghttp2.org" and  the request
@@ -2389,8 +2390,8 @@ Options:
                util::duration_str(config->http.timeout.header));
 
   std::println(out, R"(  --frontend-stream-read-timeout=<DURATION>
-              Specify read  timeout for  HTTP/2 and HTTP/3  streams in
-              the frontend connection.  0 means no timeout.
+              Specify  read  timeout  for HTTP/1,  HTTP/2  and  HTTP/3
+              streams in the frontend connection.  0 means no timeout.
               Default: {})",
                util::duration_str(config->http.upstream.timeout.stream_read));
 
@@ -3012,10 +3013,11 @@ Options:
                 request.  "-" if backend host is not available.
               * $method: HTTP method
               * $path:  Request  path  including query.   For  CONNECT
-                request, authority is recorded.
+                request (other than extended  CONNECT described in RFC
+                8441), authority is recorded.
               * $path_without_query:  $path   up  to  the   first  '?'
-                character.    For   CONNECT  request,   authority   is
-                recorded.
+                character.  For  CONNECT request (other  than extended
+                CONNECT described in RFC 8441), authority is recorded.
               * $protocol_version:   HTTP  version   (e.g.,  HTTP/1.1,
                 HTTP/2)
 

@@ -34,11 +34,13 @@ namespace {
 const MunitTest tests[]{
   munit_void_test(test_downstream_field_store_append_last_header),
   munit_void_test(test_downstream_field_store_header),
+  munit_void_test(test_downstream_field_store_verify_single_host),
   munit_void_test(test_downstream_crumble_request_cookie),
   munit_void_test(test_downstream_assemble_request_cookie),
   munit_void_test(test_downstream_rewrite_location_response_header),
   munit_void_test(test_downstream_supports_non_final_response),
   munit_void_test(test_downstream_find_affinity_cookie),
+  munit_void_test(test_downstream_get_http2_upgrade_request),
   munit_test_end(),
 };
 } // namespace
@@ -96,6 +98,25 @@ void test_downstream_field_store_header(void) {
   // By name
   assert_eq(HeaderRef("alpha"sv, "0"sv), *fs.header("alpha"sv));
   assert_null(fs.header("bravo"sv));
+}
+
+void test_downstream_field_store_verify_single_host(void) {
+  BlockAllocator balloc(16, 16);
+  FieldStore fs(balloc, 0);
+
+  assert_ok_eq(nullptr, fs.verify_single_host_or_none());
+  assert_err(Error::HTTP, fs.verify_single_host());
+
+  fs.add_header_token("host"sv, "example.com", false, http2::HD_HOST);
+  auto host = fs.header(http2::HD_HOST);
+
+  assert_ok_eq(host, fs.verify_single_host_or_none());
+  assert_ok_eq(host, fs.verify_single_host());
+
+  fs.add_header_token("host"sv, "example.com", false, http2::HD_HOST);
+
+  assert_err(Error::HTTP, fs.verify_single_host_or_none());
+  assert_err(Error::HTTP, fs.verify_single_host());
 }
 
 void test_downstream_crumble_request_cookie(void) {
@@ -203,10 +224,127 @@ void test_downstream_find_affinity_cookie(void) {
                           http2::HD_COOKIE);
   req.fs.add_header_token("cookie"sv, "short=e1e2e3e"sv, false,
                           http2::HD_COOKIE);
+  req.fs.add_header_token("cookie"sv, "x;y;noeq=01020304"sv, false,
+                          http2::HD_COOKIE);
 
   assert_eq(0xDEADBEEF, d.find_affinity_cookie("lb"sv));
   assert_eq(0xF1F2F3F4, d.find_affinity_cookie("LB"sv));
   assert_eq(0, d.find_affinity_cookie("short"sv));
+  assert_eq(0x01020304, d.find_affinity_cookie("noeq"sv));
+  assert_eq(0, d.find_affinity_cookie("x"sv));
+}
+
+void test_downstream_get_http2_upgrade_request(void) {
+  {
+    Downstream d(nullptr, nullptr, 0);
+
+    auto &req = d.request();
+    req.http2_upgrade_seen = true;
+    req.fs.add_header_token("connection"sv, "Upgrade, HTTP2-Settings"sv, false,
+                            http2::HD_CONNECTION);
+    req.fs.add_header_token("http2-settings"sv, "AAMAAABkAAQAAP__"sv, false,
+                            http2::HD_HTTP2_SETTINGS);
+
+    assert_true(d.get_http2_upgrade_request());
+  }
+
+  {
+    // Connection options may be spread across multiple Connection
+    // header fields.
+    Downstream d(nullptr, nullptr, 0);
+
+    auto &req = d.request();
+    req.http2_upgrade_seen = true;
+    req.fs.add_header_token("connection"sv, "upgrade"sv, false,
+                            http2::HD_CONNECTION);
+    req.fs.add_header_token("http2-settings"sv, "AAMAAABkAAQAAP__"sv, false,
+                            http2::HD_HTTP2_SETTINGS);
+    req.fs.add_header_token("connection"sv, "http2-settings"sv, false,
+                            http2::HD_CONNECTION);
+
+    assert_true(d.get_http2_upgrade_request());
+  }
+
+  {
+    // h2c is not seen in Upgrade header field.
+    Downstream d(nullptr, nullptr, 0);
+
+    auto &req = d.request();
+    req.fs.add_header_token("connection"sv, "Upgrade, HTTP2-Settings"sv, false,
+                            http2::HD_CONNECTION);
+    req.fs.add_header_token("http2-settings"sv, "AAMAAABkAAQAAP__"sv, false,
+                            http2::HD_HTTP2_SETTINGS);
+
+    assert_false(d.get_http2_upgrade_request());
+  }
+
+  {
+    // No Connection header field.
+    Downstream d(nullptr, nullptr, 0);
+
+    auto &req = d.request();
+    req.http2_upgrade_seen = true;
+    req.fs.add_header_token("http2-settings"sv, "AAMAAABkAAQAAP__"sv, false,
+                            http2::HD_HTTP2_SETTINGS);
+
+    assert_false(d.get_http2_upgrade_request());
+  }
+
+  {
+    // http2-settings is missing in Connection header field.
+    Downstream d(nullptr, nullptr, 0);
+
+    auto &req = d.request();
+    req.http2_upgrade_seen = true;
+    req.fs.add_header_token("connection"sv, "upgrade"sv, false,
+                            http2::HD_CONNECTION);
+    req.fs.add_header_token("http2-settings"sv, "AAMAAABkAAQAAP__"sv, false,
+                            http2::HD_HTTP2_SETTINGS);
+
+    assert_false(d.get_http2_upgrade_request());
+  }
+
+  {
+    // upgrade is missing in Connection header field.
+    Downstream d(nullptr, nullptr, 0);
+
+    auto &req = d.request();
+    req.http2_upgrade_seen = true;
+    req.fs.add_header_token("connection"sv, "http2-settings"sv, false,
+                            http2::HD_CONNECTION);
+    req.fs.add_header_token("http2-settings"sv, "AAMAAABkAAQAAP__"sv, false,
+                            http2::HD_HTTP2_SETTINGS);
+
+    assert_false(d.get_http2_upgrade_request());
+  }
+
+  {
+    // No HTTP2-Settings header field.
+    Downstream d(nullptr, nullptr, 0);
+
+    auto &req = d.request();
+    req.http2_upgrade_seen = true;
+    req.fs.add_header_token("connection"sv, "Upgrade, HTTP2-Settings"sv, false,
+                            http2::HD_CONNECTION);
+
+    assert_false(d.get_http2_upgrade_request());
+  }
+
+  {
+    // More than one HTTP2-Settings header fields.
+    Downstream d(nullptr, nullptr, 0);
+
+    auto &req = d.request();
+    req.http2_upgrade_seen = true;
+    req.fs.add_header_token("connection"sv, "Upgrade, HTTP2-Settings"sv, false,
+                            http2::HD_CONNECTION);
+    req.fs.add_header_token("http2-settings"sv, "AAMAAABkAAQAAP__"sv, false,
+                            http2::HD_HTTP2_SETTINGS);
+    req.fs.add_header_token("http2-settings"sv, "AAMAAABkAAQAAP__"sv, false,
+                            http2::HD_HTTP2_SETTINGS);
+
+    assert_false(d.get_http2_upgrade_request());
+  }
 }
 
 } // namespace shrpx
